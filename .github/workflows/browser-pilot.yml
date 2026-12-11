@@ -1,0 +1,193 @@
+name: Browser image pilot
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Reviewed full SHA of the open pilot PR
+        required: true
+        type: string
+      phase:
+        description: Build and publish, or compare all three environments
+        required: true
+        type: choice
+        options: [publish, compare]
+      digest:
+        description: Published custom image digest for the comparison
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: browser-image-pilot
+  cancel-in-progress: false
+env:
+  IMAGE: ghcr.io/gmaranca/ci-infrastructure/chromium
+  PILOT_TAG: playwright-1.62.1-chromium-pilot.1
+  OFFICIAL: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:c091b21d9fae78c76e85cd4356431e9b018402f172a214fc7d7a5e9a7e29d8ac
+jobs:
+  verify:
+    if: github.repository == 'gmaranca/ci-infrastructure' && github.ref == 'refs/heads/main' && github.actor_id == '5783299' && github.triggering_actor == 'gmaranca'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - env:
+          CANDIDATE: ${{ inputs.candidate }}
+          PHASE: ${{ inputs.phase }}
+          DIGEST: ${{ inputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$PHASE" == compare ]]; then
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls/1" |
+            jq -e --arg sha "$CANDIDATE" --arg repo "$GITHUB_REPOSITORY" '
+              .state == "open" and .base.ref == "main" and .base.repo.full_name == $repo
+              and .head.repo.full_name == $repo and .head.sha == $sha
+            '
+  build:
+    needs: verify
+    if: inputs.phase == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
+      - name: Build from the four audited candidate files
+        run: |
+          set -euo pipefail
+          context=$(mktemp -d)
+          for file in Dockerfile package.json package-lock.json smoke.cjs; do
+            test -f "images/chromium/$file" && test ! -L "images/chromium/$file"
+            cp "images/chromium/$file" "$context/"
+          done
+          sha256sum "$context/"*
+          time docker build --platform linux/amd64 -t "$IMAGE:$PILOT_TAG" "$context"
+      - name: Smoke and inspect image without network
+        run: |
+          set -euo pipefail
+          image="$IMAGE:$PILOT_TAG"
+          docker run --rm --network none --init --shm-size 1g "$image" node smoke.cjs
+          check_failure() {
+            if docker run --rm --network none --init --shm-size 1g -e "$1" "$image" node smoke.cjs >failure.log 2>&1; then
+              cat failure.log
+              return 1
+            fi
+            cat failure.log
+            grep -F "$2" failure.log
+          }
+          check_failure EXPECT_PLAYWRIGHT=0.0.0 'Playwright version mismatch'
+          check_failure EXPECT_HEADING=Incorrect Incorrect
+          docker image inspect "$image" --format '{{.Id}} {{.Size}} {{.Architecture}} {{.Config.User}} {{json .Config.Env}}'
+          docker history --no-trunc "$image"
+          docker run --rm --network none "$image" sh -ec 'du -sh /opt/*; ls -la /opt/browser-pilot /opt/playwright-browsers; dpkg-query -W'
+          docker save -o image.tar "$image"
+          sha256sum image.tar > image.tar.sha256
+          python3 - <<'PY'
+          import tarfile
+          with tarfile.open('image.tar') as archive:
+              for member in archive:
+                  if not member.name.endswith(('/layer.tar', '/data')):
+                      continue
+                  try:
+                      with tarfile.open(fileobj=archive.extractfile(member), mode='r|*') as layer:
+                          for entry in layer:
+                              parts = entry.name.removeprefix('./').split('/')
+                              assert not {'.git', '.env', '.npmrc', '.ssh', 'id_rsa', 'id_ed25519'}.intersection(parts), entry.name
+                  except tarfile.ReadError:
+                      if member.name.endswith('/layer.tar'):
+                          raise
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: audited-image
+          path: |
+            image.tar
+            image.tar.sha256
+          retention-days: 1
+  publish:
+    needs: build
+    if: inputs.phase == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: audited-image
+      - name: Publish one immutable pilot tag
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          image="$IMAGE:$PILOT_TAG"
+          if docker manifest inspect "$image" >manifest.json 2>manifest.error; then
+            echo 'Pilot tag exists; refusing to overwrite it.'
+            exit 1
+          fi
+          grep -Eiq 'manifest unknown|no such manifest|name unknown' manifest.error || { cat manifest.error; exit 1; }
+          sha256sum -c image.tar.sha256
+          docker load -i image.tar
+          docker push "$image" | tee push.log
+          grep -E 'digest: sha256:[0-9a-f]{64}' push.log >> "$GITHUB_STEP_SUMMARY"
+  compare:
+    needs: verify
+    if: inputs.phase == 'compare'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [runner, official, custom]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Prepare identical smoke workload
+        working-directory: images/chromium
+        run: time npm ci --ignore-scripts --no-audit --no-fund
+      - name: Measure pull or browser installation
+        working-directory: images/chromium
+        env:
+          VARIANT: ${{ matrix.variant }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          config=$(mktemp -d)
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
+          export DOCKER_CONFIG="$config"
+          case "$VARIANT" in
+            runner) time npx --no-install playwright install --with-deps --only-shell chromium ;;
+            official) time docker pull "$OFFICIAL" ;;
+            custom) time docker pull "$IMAGE@$DIGEST" ;;
+          esac
+      - name: Measure smoke workload
+        working-directory: images/chromium
+        env:
+          VARIANT: ${{ matrix.variant }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          case "$VARIANT" in
+            runner) time PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright" node smoke.cjs; exit ;;
+            official) target="$OFFICIAL" ;;
+            custom) target="$IMAGE@$DIGEST" ;;
+          esac
+          time docker run --rm --network none --init --shm-size 1g \
+            --user "$(id -u):$(id -g)" --mount "type=bind,src=$PWD,dst=/smoke,readonly" \
+            --workdir /smoke "$target" node smoke.cjs
