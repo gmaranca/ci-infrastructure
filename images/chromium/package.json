@@ -1,0 +1,8 @@
+{
+  "name": "chromium-ci-image-pilot",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "playwright": "1.62.1"
+  }
+}
